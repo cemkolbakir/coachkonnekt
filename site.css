@@ -83,6 +83,9 @@ ol.steps p { margin: 0; color: var(--mute); }
 .page h1 span, .hero h1 span { color: var(--accent); text-decoration: underline; text-decoration-thickness: 4px; text-underline-offset: 6px; }
 .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 16px; padding: 24px; margin: 28px 0; }
 .panel.warn { border-color: rgba(255,77,94,.45); }
+.agree { display: flex; gap: 12px; align-items: flex-start; margin: 0 0 20px; color: var(--chalk); font-weight: 600; cursor: pointer; }
+.page .panel b { overflow-wrap: anywhere; }
+.agree input { flex: none; width: 20px; height: 20px; margin: 4px 0 0; accent-color: var(--green); }
 .page code { font-family: var(--mono); }
 
 /* privacy policy */

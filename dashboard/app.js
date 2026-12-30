@@ -43,6 +43,10 @@
     var k = dayKey(iso), today = dayKey(new Date().toISOString()), y = dayKey(new Date(Date.now() - 864e5).toISOString());
     return k === today ? 'today' : k === y ? 'yesterday' : fmtDay(iso);
   }
+  function isFitbit(a) { return a.provider === 'fitbit'; }
+  function deviceName(a) { return isFitbit(a) ? 'Fitbit' : 'WHOOP'; }
+  function whole(v) { return v == null ? null : Math.round(v); }
+  function withUnit(v, unit) { return v == null ? '–' : Math.round(v).toLocaleString('en-GB') + (unit ? ' ' + unit : ''); }
   function sinceISO(days) { return new Date(Date.now() - days * 864e5).toISOString(); }
 
   async function fetchAll(make) {
@@ -57,10 +61,47 @@
   }
   function byAthlete(rows) { var m = {}; rows.forEach(function (r) { (m[r.athlete_id] = m[r.athlete_id] || []).push(r); }); return m; }
 
+  // ------------------------------------------------------------ Fitbit
+  // WHOOP sends one "recovery" per day holding a score plus HRV and resting heart rate. Fitbit sends the
+  // same body signals in daily_metrics, but no score. Here a Fitbit day is given the shape of a WHOOP
+  // recovery with an empty score, so the boards and charts can read both devices the same way.
+  function dailyToRecovery(m) {
+    return {
+      athlete_id: m.athlete_id, created_at: m.date + 'T09:00:00Z', score_state: 'SCORED', recovery_score: null, // 09:00Z = noon in Istanbul
+      hrv_rmssd_milli: m.hrv_rmssd_milli, resting_heart_rate: m.resting_heart_rate, spo2_percentage: m.spo2_percentage,
+      respiratory_rate: m.respiratory_rate, skin_temp_celsius: null
+    };
+  }
+  function hasSignals(m) { return m.hrv_rmssd_milli != null || m.resting_heart_rate != null; }
+  // Minutes with the heart working harder than the light zone, in milliseconds like all other durations here.
+  function activeMs(m) {
+    if (!m || (m.zone_moderate_min == null && m.zone_vigorous_min == null && m.zone_peak_min == null)) return null;
+    return ((m.zone_moderate_min || 0) + (m.zone_vigorous_min || 0) + (m.zone_peak_min || 0)) * 60000;
+  }
+  // Sleep stages in milliseconds, whichever device recorded them. Missing stages stay empty, not zero.
+  function sleepStages(s) {
+    var raw = (s && s.raw) || {}, w = raw.score && raw.score.stage_summary;
+    if (w) return { awake: w.total_awake_time_milli, light: w.total_light_sleep_time_milli, deep: w.total_slow_wave_sleep_time_milli, rem: w.total_rem_sleep_time_milli, disturbances: w.disturbance_count };
+    var out = { awake: s ? s.total_awake_milli : null };
+    ((raw.sleep && raw.sleep.summary && raw.sleep.summary.stagesSummary) || []).forEach(function (x) {
+      var k = { AWAKE: 'awake', LIGHT: 'light', DEEP: 'deep', REM: 'rem' }[x.type];
+      if (k && x.minutes != null) out[k] = Number(x.minutes) * 60000;
+    });
+    return out;
+  }
+  // Distance (km) and climb (m) of a workout. Google sends both in millimetres.
+  function workoutExtras(w) {
+    var sc = (w.raw && w.raw.score) || {}, g = (w.raw && w.raw.exercise && w.raw.exercise.metricsSummary) || {};
+    return {
+      km: sc.distance_meter != null ? sc.distance_meter / 1000 : g.distanceMillimeters != null ? Number(g.distanceMillimeters) / 1e6 : null,
+      climb: sc.altitude_gain_meter != null ? sc.altitude_gain_meter : g.elevationGainMillimeters != null ? Number(g.elevationGainMillimeters) / 1000 : null
+    };
+  }
+
   // ------------------------------------------------------------ metrics
   // Everything the boards show for one athlete, from their recent rows.
   function summarize(a, rec, slp, cyc) {
-    rec = (rec || []).filter(function (r) { return r.score_state === 'SCORED' && r.recovery_score != null; })
+    rec = (rec || []).filter(function (r) { return r.score_state === 'SCORED' && (r.recovery_score != null || (isFitbit(a) && hasSignals(r))); })
       .sort(function (x, y) { return Date.parse(y.created_at) - Date.parse(x.created_at); });
     slp = (slp || []).filter(function (s) { return !s.nap && s.total_sleep_milli != null; })
       .sort(function (x, y) { return Date.parse(y.end_time || y.start_time) - Date.parse(x.end_time || x.start_time); });
@@ -68,7 +109,7 @@
       .sort(function (x, y) { return Date.parse(y.start_time) - Date.parse(x.start_time); });
     var last = rec[0] || null;
     var base = avg(rec.slice(1, 8).map(function (r) { return r.hrv_rmssd_milli; }));
-    var hrvDelta = last && base ? (last.hrv_rmssd_milli - base) / base : null;
+    var hrvDelta = last && last.hrv_rmssd_milli != null && base ? (last.hrv_rmssd_milli - base) / base : null;
     var s = {
       athlete: a,
       recovery: last ? round(last.recovery_score) : null,
@@ -79,11 +120,11 @@
       sleepMs: slp[0] ? slp[0].total_sleep_milli : null,
       sleepPerf: slp[0] ? round(slp[0].sleep_performance_percentage) : null,
       strain: cyc[0] ? round(cyc[0].strain, 1) : null,
-      spark: rec.slice(0, 7).reverse().map(function (r) { return r.recovery_score; }),
+      spark: rec.filter(function (r) { return r.recovery_score != null; }).slice(0, 7).reverse().map(function (r) { return r.recovery_score; }),
       flags: []
     };
     var name = fullName(a);
-    if (!a.connected) s.flags.push({ kind: 'sync', t: name, m: 'Disconnected from WHOOP. Send them a new invite link to reconnect.' });
+    if (!a.connected) s.flags.push({ kind: 'sync', t: name, m: 'Disconnected from ' + deviceName(a) + '. Send them a new invite link to reconnect.' });
     else if (!a.last_sync_at || Date.now() - Date.parse(a.last_sync_at) > 36 * 3600000) s.flags.push({ kind: 'sync', t: name, m: 'Last synced ' + ago(a.last_sync_at) });
     if (s.recovery != null && s.recovery < 34) s.flags.push({ kind: 'red', t: name, m: 'Recovery ' + s.recovery + '% (' + relDay(s.recoveryAt) + '). Keep training light.' });
     if (hrvDelta != null && hrvDelta < -0.15) s.flags.push({ kind: 'hrv', t: name, m: 'HRV ' + Math.round(-hrvDelta * 100) + '% below their 7-day average' });
@@ -227,7 +268,7 @@
   }
 
   async function loadAthletes() {
-    var r = await sb.from('athletes').select('id,first_name,last_name,email,team_id,connected,connected_at,last_sync_at,last_sync_error').order('first_name');
+    var r = await sb.from('athletes').select('id,first_name,last_name,email,team_id,provider,connected,connected_at,last_sync_at,last_sync_error').order('first_name');
     if (r.error) throw r.error;
     state.athletes = r.data;
     return r.data;
@@ -239,11 +280,12 @@
     var jobs = [
       fetchAll(function () { return sb.from('recoveries').select('athlete_id,cycle_id,created_at,score_state,recovery_score,hrv_rmssd_milli,resting_heart_rate').in('athlete_id', ids).gte('created_at', since).order('created_at'); }),
       fetchAll(function () { return sb.from('sleeps').select('athlete_id,start_time,end_time,nap,score_state,sleep_performance_percentage,total_sleep_milli,total_in_bed_milli').in('athlete_id', ids).gte('start_time', since).order('start_time'); }),
-      fetchAll(function () { return sb.from('cycles').select('athlete_id,start_time,end_time,score_state,strain').in('athlete_id', ids).gte('start_time', since).order('start_time'); })
+      fetchAll(function () { return sb.from('cycles').select('athlete_id,start_time,end_time,score_state,strain').in('athlete_id', ids).gte('start_time', since).order('start_time'); }),
+      fetchAll(function () { return sb.from('daily_metrics').select('athlete_id,date,resting_heart_rate,hrv_rmssd_milli,spo2_percentage,respiratory_rate').in('athlete_id', ids).gte('date', since.slice(0, 10)).order('date').order('athlete_id'); })
     ];
     if (withWorkouts) jobs.push(fetchAll(function () { return sb.from('workouts').select('athlete_id,start_time,end_time,sport_name,score_state,strain,average_heart_rate,max_heart_rate').in('athlete_id', ids).gte('start_time', since).order('start_time', { ascending: false }); }));
     var res = await Promise.all(jobs);
-    return { rec: byAthlete(res[0]), slp: byAthlete(res[1]), cyc: byAthlete(res[2]), wk: byAthlete(res[3] || []) };
+    return { rec: byAthlete(res[0].concat(res[3].filter(hasSignals).map(dailyToRecovery))), slp: byAthlete(res[1]), cyc: byAthlete(res[2]), wk: byAthlete(res[4] || []) };
   }
 
   // ------------------------------------------------------------ pages
@@ -292,12 +334,12 @@
     var rows = athletes.map(function (a) {
       return '<tr><td class="name"><a href="#/athlete/' + a.id + '">' + esc(fullName(a)) + '</a></td>' +
         '<td><select data-move="' + a.id + '" aria-label="Team for ' + esc(fullName(a)) + '">' + opts(a.team_id) + '</select></td>' +
-        '<td>' + (a.connected ? '<span class="z-green"><span class="dot"></span>Connected</span>' : '<span class="z-red"><span class="dot"></span>Disconnected</span>') + '</td>' +
+        '<td>' + '<span class="device">' + deviceName(a) + '</span> ' + (a.connected ? '<span class="z-green"><span class="dot"></span>Connected</span>' : '<span class="z-red"><span class="dot"></span>Disconnected</span>') + '</td>' +
         '<td>' + esc(ago(a.last_sync_at)) + '</td><td class="small ' + (a.last_sync_error ? 'err' : 'muted') + '" style="white-space:normal;max-width:360px">' + esc(a.last_sync_error || 'OK') + '</td>' +
-        '<td><button class="linkbtn danger" data-remove="' + a.id + '" data-name="' + esc(fullName(a)) + '">Remove</button></td></tr>';
+        '<td><button class="linkbtn danger" data-remove="' + a.id + '" data-provider="' + esc(a.provider) + '" data-name="' + esc(fullName(a)) + '">Remove</button></td></tr>';
     }).join('');
-    return '<div style="margin-top:32px"><p class="kicker">Owner</p><h2>All athletes and sync status</h2><p class="sub small" style="margin-bottom:12px">Only you can see this section. Change a team to move an athlete between boards. Remove disconnects an athlete from WHOOP and deletes all their data.</p>' +
-      '<div class="tablewrap"><table><thead><tr><th>Athlete</th><th>Team</th><th>WHOOP</th><th>Last sync</th><th>Sync message</th><th></th></tr></thead><tbody>' +
+    return '<div style="margin-top:32px"><p class="kicker">Owner</p><h2>All athletes and sync status</h2><p class="sub small" style="margin-bottom:12px">Only you can see this section. Change a team to move an athlete between boards. Remove disconnects their WHOOP or Fitbit and deletes all their data.</p>' +
+      '<div class="tablewrap"><table><thead><tr><th>Athlete</th><th>Team</th><th>Device</th><th>Last sync</th><th>Sync message</th><th></th></tr></thead><tbody>' +
       (rows || '<tr><td colspan="6" class="muted">No athletes connected yet.</td></tr>') + '</tbody></table></div></div>';
   }
   function wireOwner() {
@@ -310,15 +352,15 @@
       });
     });
   }
-  // Owner: revoke WHOOP access and delete all of an athlete's data (handled by the server function).
+  // Owner: revoke WHOOP or Google (Fitbit) access and delete all of an athlete's data (handled by the server function).
   function wireRemove() {
     app.querySelectorAll('button[data-remove]').forEach(function (btn) {
       btn.addEventListener('click', async function () {
-        var name = btn.getAttribute('data-name');
-        if (!confirm('Remove ' + name + '?\n\nThis disconnects CoachKonnekt from their WHOOP account and permanently deletes all their data here. They can rejoin later with a new invite link.')) return;
+        var name = btn.getAttribute('data-name'), fitbit = btn.getAttribute('data-provider') === 'fitbit';
+        if (!confirm('Remove ' + name + '?\n\nThis disconnects CoachKonnekt from their ' + (fitbit ? 'Fitbit' : 'WHOOP') + ' account and permanently deletes all their data here. They can rejoin later with a new invite link.')) return;
         btn.disabled = true; btn.textContent = 'Removing…';
         try {
-          var r = await fetch(SUPABASE_URL + '/functions/v1/whoop/remove', {
+          var r = await fetch(SUPABASE_URL + '/functions/v1/' + (fitbit ? 'fitbit' : 'whoop') + '/remove', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + state.session.access_token },
             body: JSON.stringify({ athlete_id: btn.getAttribute('data-remove') })
@@ -326,7 +368,8 @@
           var j = await r.json();
           if (!r.ok) throw new Error(j.error || ('Error ' + r.status));
           await route();
-          alertBox(name + ' was removed.' + (j.whoop_access_revoked ? ' WHOOP access revoked.' : ' WHOOP access was already disconnected.'), true);
+          if (fitbit) alertBox(name + ' was removed.' + (j.google_access_revoked ? ' Google access revoked.' : ' ' + (j.note || 'Google did not confirm that access was cancelled.')), true);
+          else alertBox(name + ' was removed.' + (j.whoop_access_revoked ? ' WHOOP access revoked.' : ' WHOOP access was already disconnected.'), true);
         } catch (e) {
           btn.disabled = false; btn.textContent = 'Remove';
           alertBox('Could not remove ' + name + ': ' + e.message);
@@ -346,7 +389,9 @@
     var sums = athletes.map(function (a) { return summarize(a, hist.rec[a.id], hist.slp[a.id], hist.cyc[a.id]); });
 
     var teamRec = avg(sums.map(function (s) { return s.recovery; }));
-    var teamHrv = avg(sums.map(function (s) { return s.hrv; }));
+    // WHOOP and Fitbit measure HRV differently, so a mixed team averages only its WHOOP athletes.
+    var fitbits = athletes.filter(isFitbit).length, mixed = fitbits > 0 && fitbits < athletes.length;
+    var teamHrv = avg(sums.filter(function (s) { return !mixed || !isFitbit(s.athlete); }).map(function (s) { return s.hrv; }));
     var teamSleep = avg(sums.map(function (s) { return s.sleepMs; }));
     var flags = [].concat.apply([], sums.map(function (s) { return s.flags.map(function (f) { f.id = s.athlete.id; return f; }); }));
     var attention = sums.filter(function (s) { return s.flags.length; }).length;
@@ -354,21 +399,22 @@
     // Team average recovery per day, last 28 days
     var days = lastNDays(28).map(function (d) {
       var vals = [];
-      athletes.forEach(function (a) { (hist.rec[a.id] || []).forEach(function (r) { if (r.score_state === 'SCORED' && dayKey(r.created_at) === d.key) vals.push(r.recovery_score); }); });
+      athletes.forEach(function (a) { (hist.rec[a.id] || []).forEach(function (r) { if (r.score_state === 'SCORED' && r.recovery_score != null && dayKey(r.created_at) === d.key) vals.push(r.recovery_score); }); });
       var v = avg(vals); return { label: d.label, bar: v == null ? null : Math.round(v), title: d.label + ': ' + (v == null ? 'no data' : Math.round(v) + '% (' + vals.length + ' athletes)') };
     });
 
     var html = '<div class="head"><div><p class="kicker">Team board · ' + esc(fmtDay(new Date().toISOString())) + '</p><h1>' + esc(team.name) + '</h1>' +
-      '<p class="sub">' + athletes.length + ' athlete' + (athletes.length === 1 ? '' : 's') + ' · ' + sums.filter(function (s) { return s.recoveryAt && Date.now() - Date.parse(s.recoveryAt) < 30 * 3600000; }).length + ' with a recovery score today</p></div></div>';
+      '<p class="sub">' + athletes.length + ' athlete' + (athletes.length === 1 ? '' : 's') + ' · ' + sums.filter(function (s) { return s.recovery != null && Date.now() - Date.parse(s.recoveryAt) < 30 * 3600000; }).length + ' with a recovery score today</p></div></div>';
     html += '<div class="grid4">' +
       tile('Team recovery', teamRec == null ? '–' : '<span class="z-' + zone(teamRec) + '">' + Math.round(teamRec) + '%</span>') +
-      tile('Avg HRV', teamHrv == null ? '–' : Math.round(teamHrv) + '<small>ms</small>') +
+      tile(mixed ? 'Avg HRV · WHOOP' : 'Avg HRV', teamHrv == null ? '–' : Math.round(teamHrv) + '<small>ms</small>') +
       tile('Avg sleep', teamSleep == null ? '–' : hm(teamSleep)) +
       tile('Need attention', '<span class="' + (attention ? 'z-red' : '') + '">' + attention + '</span><small>athletes</small>') + '</div>';
     html += '<div class="grid2"><div class="panel chart"><h2>Team recovery · 28 days</h2><p class="sub small">Daily average of athletes with a score that day.</p>' +
       barChart(days, { label: 'Team average recovery per day' }) + '</div>' +
       '<div class="panel"><h2>Flags <span class="muted small">(' + flags.length + ')</span></h2>' + flagList(flags) + '</div></div>';
     html += athleteTable(sums);
+    if (fitbits) html += '<p class="muted small" style="margin:8px 0 0">Fitbit does not share a recovery or strain score, so those columns stay empty for Fitbit athletes.</p>';
     html += '<div class="panel invite" style="margin-top:16px"><h2>Invite an athlete to ' + esc(team.name) + '</h2>' +
       '<p class="sub small">Each invite link is for one athlete. It works once and expires after 2 days.</p>' +
       '<form id="invForm" class="linkrow"><input id="invName" maxlength="80" placeholder="Athlete name, e.g. Mert Demir" aria-label="Athlete name" required style="flex:1;min-width:220px">' +
@@ -472,8 +518,8 @@
       });
       tb.innerHTML = rows.map(function (s) {
         var a = s.athlete, d = s.hrvDelta;
-        return '<tr class="click' + (a.connected ? '' : ' off') + '" data-id="' + a.id + '"><td class="name"><a href="#/athlete/' + a.id + '">' + esc(fullName(a)) + '</a></td>' +
-          '<td class="num z-' + zone(s.recovery) + '"><span class="dot"></span><b>' + (s.recovery == null ? '–' : s.recovery + '%') + '</b> <span class="muted small">' + (s.recoveryAt ? relDay(s.recoveryAt) : '') + '</span></td>' +
+        return '<tr class="click' + (a.connected ? '' : ' off') + '" data-id="' + a.id + '"><td class="name"><a href="#/athlete/' + a.id + '">' + esc(fullName(a)) + '</a> <span class="device">' + deviceName(a) + '</span></td>' +
+          '<td class="num z-' + zone(s.recovery) + '"><span class="dot"></span><b>' + (s.recovery == null ? '–' : s.recovery + '%') + '</b> <span class="muted small">' + (s.recovery != null ? relDay(s.recoveryAt) : '') + '</span></td>' +
           '<td class="num">' + (s.hrv == null ? '–' : s.hrv + ' ms') + (d == null ? '' : ' <span class="small ' + (d >= 0 ? 'up' : 'down') + '">' + (d >= 0 ? '▲' : '▼') + Math.abs(Math.round(d * 100)) + '%</span>') + '</td>' +
           '<td class="num">' + (s.rhr == null ? '–' : s.rhr + ' bpm') + '</td>' +
           '<td class="num">' + hm(s.sleepMs) + (s.sleepPerf == null ? '' : ' <span class="muted small">' + s.sleepPerf + '%</span>') + '</td>' +
@@ -495,6 +541,7 @@
 
   // ------------------------------------------------------------ athlete page
   // Route: #/athlete/<id>/<YYYY-MM-DD>/<view>   view: overview | recovery | sleep | strain | workout:<workoutId>
+  // Fitbit athletes have "vitals" and "activity" in place of recovery and strain.
   var athleteCache = {};
   var chartRange = 14;
   var DAY_HISTORY = 90;
@@ -507,14 +554,15 @@
       fetchAll(function () { return sb.from('recoveries').select('cycle_id,sleep_id,created_at,score_state,recovery_score,hrv_rmssd_milli,resting_heart_rate,spo2_percentage,skin_temp_celsius').eq('athlete_id', id).gte('created_at', since).order('created_at'); }),
       fetchAll(function () { return sb.from('sleeps').select('id,cycle_id,start_time,end_time,nap,score_state,sleep_performance_percentage,sleep_efficiency_percentage,respiratory_rate,total_sleep_milli,total_in_bed_milli,total_awake_milli,raw').eq('athlete_id', id).gte('start_time', since).order('start_time'); }),
       fetchAll(function () { return sb.from('cycles').select('id,start_time,end_time,score_state,strain,kilojoule,average_heart_rate,max_heart_rate').eq('athlete_id', id).gte('start_time', since).order('start_time'); }),
-      fetchAll(function () { return sb.from('workouts').select('id,start_time,end_time,sport_name,score_state,strain,average_heart_rate,max_heart_rate,kilojoule,raw').eq('athlete_id', id).gte('start_time', since).order('start_time'); })
+      fetchAll(function () { return sb.from('workouts').select('id,start_time,end_time,sport_name,score_state,strain,average_heart_rate,max_heart_rate,kilojoule,raw').eq('athlete_id', id).gte('start_time', since).order('start_time'); }),
+      fetchAll(function () { return sb.from('daily_metrics').select('*').eq('athlete_id', id).gte('date', since.slice(0, 10)).order('date'); })
     ]);
-    var data = { rec: res[0], slp: res[1], cyc: res[2], wk: res[3] };
+    var data = { rec: res[0].concat(res[4].filter(hasSignals).map(dailyToRecovery)), slp: res[1], cyc: res[2], wk: res[3], daily: res[4] };
     athleteCache[id] = { at: Date.now(), data: data };
     return data;
   }
 
-  // Everything WHOOP recorded for one calendar day (Istanbul time).
+  // Everything the device recorded for one calendar day (Istanbul time).
   function dayData(d, key) {
     var rec = d.rec.filter(function (r) { return r.score_state === 'SCORED' && dayKey(r.created_at) === key; }).pop() || null;
     var sleeps = d.slp.filter(function (s) { return s.end_time && dayKey(s.end_time) === key; });
@@ -528,7 +576,7 @@
     var wk = cyc
       ? d.wk.filter(function (w) { return inCycle(w, cyc); })
       : d.wk.filter(function (w) { return dayKey(w.start_time) === key && !d.cyc.some(function (c) { return inCycle(w, c); }); });
-    return { key: key, rec: rec, sleep: main, naps: naps, cyc: cyc, wk: wk };
+    return { key: key, rec: rec, sleep: main, naps: naps, cyc: cyc, wk: wk, daily: d.daily.filter(function (m) { return m.date === key; })[0] || null };
   }
   function inCycle(w, c) {
     var t = Date.parse(w.start_time);
@@ -562,6 +610,12 @@
       '<span class="ring-label">' + esc(label) + ' ›</span></a>';
   }
 
+  // Same card as a ring but only a number, for Fitbit values that have no maximum.
+  function statCard(text, sub, label, view, active) {
+    return '<a class="ring stat' + (active ? ' on' : '') + '" href="' + view + '"><span class="stat-val">' + esc(text) + (sub ? '<small>' + esc(sub) + '</small>' : '') + '</span>' +
+      '<span class="ring-label">' + esc(label) + ' ›</span></a>';
+  }
+
   // One metric row with the 30-day comparison, like WHOOP's detail screens.
   function metricRow(label, val, unit, base, better, fmt) {
     fmt = fmt || function (v) { return String(round(v, 1)); };
@@ -590,18 +644,20 @@
     if (!/^\d{4}-\d{2}-\d{2}$/.test(key || '')) {
       // Start on the latest day that has a recovery or sleep, else today.
       var last = d.rec.filter(function (r) { return r.score_state === 'SCORED'; }).pop();
-      key = last ? dayKey(last.created_at) : today;
+      var lastSleep = d.slp.filter(function (x) { return x.end_time; }).pop();
+      key = last ? dayKey(last.created_at) : lastSleep ? dayKey(lastSleep.end_time) : today;
     }
     if (key > today) key = today;
     var minKey = shiftKey(today, -DAY_HISTORY);
     if (key < minKey) key = minKey;
     view = view || 'overview';
+    var fitbit = isFitbit(a);
     var base = '#/athlete/' + id + '/';
     var dd = dayData(d, key);
     var s = summarize(a, d.rec.filter(function (r) { return dayKey(r.created_at) <= today; }), d.slp, d.cyc);
 
     var html = '<p class="small"><a href="#/team/' + (team ? esc(team.slug) : '') + '" class="muted">← ' + esc(team ? team.name : 'Overview') + '</a></p>' +
-      '<div class="head"><div><p class="kicker">' + esc(team ? team.name : 'No team') + ' · ' + (a.connected ? 'WHOOP synced ' + esc(ago(a.last_sync_at)) : 'Disconnected') + '</p><h1>' + esc(fullName(a)) + '</h1></div></div>';
+      '<div class="head"><div><p class="kicker">' + esc(team ? team.name : 'No team') + ' · ' + (a.connected ? deviceName(a) + ' synced ' + esc(ago(a.last_sync_at)) : 'Disconnected') + '</p><h1>' + esc(fullName(a)) + '</h1></div></div>';
     if (s.flags.length) html += '<div class="panel" style="margin-bottom:16px"><h2>Flags</h2>' + flagList(s.flags.map(function (f) { f.id = a.id; return f; })) + '</div>';
 
     // ---- day navigator
@@ -619,7 +675,12 @@
     var sleepPerf = slp ? round(slp.sleep_performance_percentage) : null;
     var recScore = rec ? round(rec.recovery_score) : null;
     var strain = cyc && cyc.strain != null ? round(cyc.strain, 1) : null;
-    html += '<div class="rings">' +
+    if (fitbit) html += '<div class="rings">' +
+      statCard(slp ? hmClock(slp.total_sleep_milli) : '–', slp ? 'hours' : '', 'Sleep', base + key + '/sleep', view === 'sleep') +
+      statCard(withUnit(rec && rec.hrv_rmssd_milli), rec && rec.hrv_rmssd_milli != null ? 'ms' : '', 'HRV', base + key + '/vitals', view === 'vitals') +
+      statCard(withUnit(dd.daily && dd.daily.steps), '', 'Steps', base + key + '/activity', view === 'activity') +
+      '</div>';
+    else html += '<div class="rings">' +
       ring(sleepPerf, 100, '#8fa6c0', sleepPerf == null ? '–' : String(sleepPerf), sleepPerf == null ? '' : '%', 'Sleep', base + key + '/sleep', view === 'sleep') +
       ring(recScore, 100, zoneHex(recScore), recScore == null ? '–' : String(recScore), recScore == null ? '' : '%', 'Recovery', base + key + '/recovery', view === 'recovery') +
       ring(strain, 21, '#3aa0ff', strain == null ? '–' : strain.toFixed(1), '', 'Strain', base + key + '/strain', view === 'strain') +
@@ -629,9 +690,9 @@
     var acts = [];
     if (slp) acts.push({ kind: 'sleep', href: base + key + '/sleep', chip: hmClock(slp.total_sleep_milli), title: 'Sleep', start: slp.start_time, end: slp.end_time, cls: 'chip-sleep' });
     dd.naps.forEach(function (n) { acts.push({ kind: 'nap', href: base + key + '/sleep', chip: hmClock(n.total_sleep_milli), title: 'Nap', start: n.start_time, end: n.end_time, cls: 'chip-sleep' }); });
-    dd.wk.forEach(function (w) { acts.push({ kind: 'workout', href: base + key + '/workout:' + w.id, chip: w.strain == null ? '–' : round(w.strain, 1).toFixed(1), title: sportName(w), start: w.start_time, end: w.end_time, cls: 'chip-strain', on: view === 'workout:' + w.id }); });
+    dd.wk.forEach(function (w) { acts.push({ kind: 'workout', href: base + key + '/workout:' + w.id, chip: fitbit ? (w.end_time ? hmClock(Date.parse(w.end_time) - Date.parse(w.start_time)) : '–') : w.strain == null ? '–' : round(w.strain, 1).toFixed(1), title: sportName(w), start: w.start_time, end: w.end_time, cls: 'chip-strain', on: view === 'workout:' + w.id }); });
     acts.sort(function (x, y) { return Date.parse(x.start) - Date.parse(y.start); });
-    var detail = dayDetail(d, dd, view, base);
+    var detail = dayDetail(d, dd, view, base, fitbit);
     html += '<div class="daygrid"><div class="panel"><h2>Activities</h2>' + (acts.length ? '<div class="acts">' + acts.map(function (x) {
       return '<a class="act' + (x.on ? ' on' : '') + '" href="' + x.href + '"><span class="chip ' + x.cls + '">' + esc(x.chip) + '</span><b>' + esc(x.title) + '</b><span class="times">' + esc(clock(x.start)) + '<br>' + esc(clock(x.end)) + '</span></a>';
     }).join('') + '</div>' : '<p class="muted">Nothing recorded on this day.</p>') + '</div>' +
@@ -640,7 +701,7 @@
     // ---- trend charts
     html += '<div class="trendhead"><h2>Trends</h2><div class="seg">' + [7, 14, 30].map(function (n) {
       return '<button type="button" data-range="' + n + '" class="' + (chartRange === n ? 'on' : '') + '">' + n + ' days</button>';
-    }).join('') + '</div></div><p class="sub small" style="margin:-4px 0 12px">Tap a bar or dot to open that day.</p>' + trendCharts(d, key, base);
+    }).join('') + '</div></div><p class="sub small" style="margin:-4px 0 12px">Tap a bar or dot to open that day.</p>' + trendCharts(d, key, base, fitbit);
 
     app.innerHTML = html;
     var inp = document.getElementById('dayInput');
@@ -655,9 +716,33 @@
   }
 
   // ---- detail panel for the chosen view
-  function dayDetail(d, dd, view, base) {
+  function dayDetail(d, dd, view, base, fitbit) {
     var key = dd.key, rec = dd.rec, slp = dd.sleep, cyc = dd.cyc;
     var cmp = '<p class="cmp">' + esc(keyLabel(key, { weekday: 'short', day: 'numeric', month: 'short' })) + ' <span>vs. last 30 days</span></p>';
+    var int = function (v) { return Math.round(v).toLocaleString('en-GB'); };
+    if (fitbit && view === 'vitals') {
+      if (!rec) return '<h2>Body signals</h2><p class="muted">No HRV or resting heart rate for this day.</p>';
+      return '<h2>Body signals</h2>' + cmp +
+        metricRow('Heart rate variability', rec.hrv_rmssd_milli, 'ms', avg30(d, key, function (x) { return x.rec && x.rec.hrv_rmssd_milli; }), 1, int) +
+        metricRow('Resting heart rate', rec.resting_heart_rate, 'bpm', avg30(d, key, function (x) { return x.rec && x.rec.resting_heart_rate; }), -1, int) +
+        metricRow('Respiratory rate', rec.respiratory_rate, 'rpm', avg30(d, key, function (x) { return x.rec && x.rec.respiratory_rate; }), 0) +
+        metricRow('Blood oxygen', rec.spo2_percentage, '%', avg30(d, key, function (x) { return x.rec && x.rec.spo2_percentage; }), 1) +
+        '<p class="muted small" style="margin:12px 0 0">Fitbit does not share a recovery score. Compare HRV only with this athlete\'s own average, not with WHOOP athletes.</p>';
+    }
+    if (fitbit && view === 'activity') {
+      var m = dd.daily;
+      if (!m && !dd.wk.length) return '<h2>Activity</h2><p class="muted">No activity recorded for this day.</p>';
+      var zoneRow = function (label, col) {
+        var ms = function (x) { return x && x[col] != null ? x[col] * 60000 : null; };
+        return metricRow(label, ms(m), '', avg30(d, key, function (x) { return ms(x.daily); }), 0, hmClock);
+      };
+      return '<h2>Activity</h2>' + cmp +
+        metricRow('Steps', m && m.steps, '', avg30(d, key, function (x) { return x.daily && x.daily.steps; }), 0, int) +
+        zoneRow('Light heart rate zone', 'zone_light_min') + zoneRow('Moderate zone', 'zone_moderate_min') +
+        zoneRow('Vigorous zone', 'zone_vigorous_min') + zoneRow('Peak zone', 'zone_peak_min') +
+        metricRow('Workouts', dd.wk.length, '', avg30(d, key, function (x) { return x.daily ? x.wk.length : null; }), 0) +
+        '<p class="muted small" style="margin:12px 0 0">Zone times are hours:minutes. Fitbit does not share a strain score.</p>';
+    }
     if (view === 'recovery') {
       if (!rec) return '<h2>Recovery</h2><p class="muted">No recovery score for this day.</p>';
       var rr = slp ? slp.respiratory_rate : null;
@@ -671,26 +756,29 @@
     }
     if (view === 'sleep') {
       if (!slp) return '<h2>Sleep</h2><p class="muted">No sleep recorded for this day.</p>';
-      var sc = (slp.raw && slp.raw.score) || {}, st = sc.stage_summary || {}, need = sc.sleep_needed || {};
+      var sc = (slp.raw && slp.raw.score) || {}, st = sleepStages(slp), need = sc.sleep_needed || {};
       var needMs = need.baseline_milli != null ? (need.baseline_milli || 0) + (need.need_from_sleep_debt_milli || 0) + (need.need_from_recent_strain_milli || 0) + (need.need_from_recent_nap_milli || 0) : null;
-      var light = st.total_light_sleep_time_milli, deep = st.total_slow_wave_sleep_time_milli, rem = st.total_rem_sleep_time_milli, awake = st.total_awake_time_milli;
+      var light = st.light, deep = st.deep, rem = st.rem, awake = st.awake;
+      var hasStages = light != null || deep != null || rem != null;
+      var stageAvg = function (k) { return avg30(d, key, function (x) { return x.sleep && sleepStages(x.sleep)[k]; }); };
+      var breath = function (x) { return x.sleep && x.sleep.respiratory_rate != null ? x.sleep.respiratory_rate : x.rec && x.rec.respiratory_rate; };
       var tot = (light || 0) + (deep || 0) + (rem || 0) + (awake || 0);
-      var bar = tot ? '<div class="stagebar" aria-hidden="true">' + [[awake, '#a3acb2'], [light, '#8fa6c0'], [deep, '#6c63ff'], [rem, '#c084fc']].map(function (p) { return '<i style="flex:' + (p[0] || 0) + ';background:' + p[1] + '"></i>'; }).join('') + '</div>' : '';
+      var bar = tot && hasStages ? '<div class="stagebar" aria-hidden="true">' + [[awake, '#a3acb2'], [light, '#8fa6c0'], [deep, '#6c63ff'], [rem, '#c084fc']].map(function (p) { return '<i style="flex:' + (p[0] || 0) + ';background:' + p[1] + '"></i>'; }).join('') + '</div>' : '';
       var hoursFmt = function (v) { return hmClock(v); };
       return '<h2>Sleep <b class="big">' + hmClock(slp.total_sleep_milli) + '</b><small class="muted"> hours</small></h2>' +
-        '<p class="muted small" style="margin:0 0 8px">' + esc(clock(slp.start_time)) + ' – ' + esc(clock(slp.end_time)) + ' · performance ' + (slp.sleep_performance_percentage == null ? '–' : Math.round(slp.sleep_performance_percentage) + '%') + '</p>' + bar +
-        '<div class="legend"><span><i style="background:#a3acb2"></i>Awake</span><span><i style="background:#8fa6c0"></i>Light</span><span><i style="background:#6c63ff"></i>Deep (SWS)</span><span><i style="background:#c084fc"></i>REM</span></div>' + cmp +
+        '<p class="muted small" style="margin:0 0 8px">' + esc(clock(slp.start_time)) + ' – ' + esc(clock(slp.end_time)) + (fitbit ? '' : ' · performance ' + (slp.sleep_performance_percentage == null ? '–' : Math.round(slp.sleep_performance_percentage) + '%')) + '</p>' + bar +
+        (fitbit && !hasStages ? '' : '<div class="legend"><span><i style="background:#a3acb2"></i>Awake</span><span><i style="background:#8fa6c0"></i>Light</span><span><i style="background:#6c63ff"></i>Deep (SWS)</span><span><i style="background:#c084fc"></i>REM</span></div>') + cmp +
         metricRow('Hours of sleep', slp.total_sleep_milli, '', avg30(d, key, function (x) { return x.sleep && x.sleep.total_sleep_milli; }), 1, hoursFmt) +
         (needMs != null ? metricRow('Sleep needed', needMs, '', avg30(d, key, function (x) { var n = x.sleep && x.sleep.raw && x.sleep.raw.score && x.sleep.raw.score.sleep_needed; return n && n.baseline_milli != null ? n.baseline_milli + (n.need_from_sleep_debt_milli || 0) + (n.need_from_recent_strain_milli || 0) + (n.need_from_recent_nap_milli || 0) : null; }), 0, hoursFmt) : '') +
         metricRow('Time in bed', slp.total_in_bed_milli, '', avg30(d, key, function (x) { return x.sleep && x.sleep.total_in_bed_milli; }), 0, hoursFmt) +
-        metricRow('Awake', awake, '', avg30(d, key, function (x) { return x.sleep && x.sleep.raw && x.sleep.raw.score && x.sleep.raw.score.stage_summary && x.sleep.raw.score.stage_summary.total_awake_time_milli; }), -1, hoursFmt) +
-        metricRow('Light sleep', light, '', avg30(d, key, function (x) { return x.sleep && x.sleep.raw && x.sleep.raw.score && x.sleep.raw.score.stage_summary && x.sleep.raw.score.stage_summary.total_light_sleep_time_milli; }), 0, hoursFmt) +
-        metricRow('Deep sleep (SWS)', deep, '', avg30(d, key, function (x) { return x.sleep && x.sleep.raw && x.sleep.raw.score && x.sleep.raw.score.stage_summary && x.sleep.raw.score.stage_summary.total_slow_wave_sleep_time_milli; }), 1, hoursFmt) +
-        metricRow('REM sleep', rem, '', avg30(d, key, function (x) { return x.sleep && x.sleep.raw && x.sleep.raw.score && x.sleep.raw.score.stage_summary && x.sleep.raw.score.stage_summary.total_rem_sleep_time_milli; }), 1, hoursFmt) +
+        metricRow('Awake', awake, '', stageAvg('awake'), -1, hoursFmt) +
+        metricRow('Light sleep', light, '', stageAvg('light'), 0, hoursFmt) +
+        metricRow('Deep sleep (SWS)', deep, '', stageAvg('deep'), 1, hoursFmt) +
+        metricRow('REM sleep', rem, '', stageAvg('rem'), 1, hoursFmt) +
         metricRow('Sleep efficiency', slp.sleep_efficiency_percentage, '%', avg30(d, key, function (x) { return x.sleep && x.sleep.sleep_efficiency_percentage; }), 1, function (v) { return String(Math.round(v)); }) +
         (sc.sleep_consistency_percentage != null ? metricRow('Sleep consistency', sc.sleep_consistency_percentage, '%', avg30(d, key, function (x) { return x.sleep && x.sleep.raw && x.sleep.raw.score && x.sleep.raw.score.sleep_consistency_percentage; }), 1, function (v) { return String(Math.round(v)); }) : '') +
-        metricRow('Respiratory rate', slp.respiratory_rate, 'rpm', avg30(d, key, function (x) { return x.sleep && x.sleep.respiratory_rate; }), 0) +
-        (st.disturbance_count != null ? metricRow('Disturbances', st.disturbance_count, '', avg30(d, key, function (x) { return x.sleep && x.sleep.raw && x.sleep.raw.score && x.sleep.raw.score.stage_summary && x.sleep.raw.score.stage_summary.disturbance_count; }), -1, function (v) { return String(Math.round(v)); }) : '');
+        metricRow('Respiratory rate', breath(dd), 'rpm', avg30(d, key, breath), 0) +
+        (st.disturbances != null ? metricRow('Disturbances', st.disturbances, '', stageAvg('disturbances'), -1, function (v) { return String(Math.round(v)); }) : '');
     }
     if (view === 'strain') {
       if (!cyc || cyc.strain == null) return '<h2>Strain</h2><p class="muted">No strain recorded for this day.</p>';
@@ -712,7 +800,7 @@
     if (view.indexOf('workout:') === 0) {
       var w = dd.wk.filter(function (x) { return String(x.id) === view.slice(8); })[0];
       if (!w) return '<h2>Workout</h2><p class="muted">Workout not found on this day.</p>';
-      var sc2 = (w.raw && w.raw.score) || {}, zd = sc2.zone_durations;
+      var sc2 = (w.raw && w.raw.score) || {}, zd = sc2.zone_durations, extra = workoutExtras(w);
       var dur = w.end_time ? Date.parse(w.end_time) - Date.parse(w.start_time) : null;
       var same = function (pick) { var vals = d.wk.filter(function (x) { return x.sport_name === w.sport_name && x.id !== w.id && Date.parse(x.start_time) < Date.parse(w.start_time) && Date.parse(w.start_time) - Date.parse(x.start_time) < 30 * 864e5; }).map(pick); return avg(vals); };
       var zoneBars = '';
@@ -721,27 +809,36 @@
         var mx = Math.max.apply(null, zs) || 1, zc = ['#5b646b', '#8fa6c0', '#3aa0ff', '#3ddc84', '#f5c542', '#ff4d5e'];
         zoneBars = '<div class="zones">' + zs.map(function (v, i) { return '<div class="zrow"><span>Zone ' + i + '</span><div><i style="width:' + Math.round(v / mx * 100) + '%;background:' + zc[i] + '"></i></div><b>' + hmClock(v) + '</b></div>'; }).reverse().join('') + '</div>';
       }
-      return '<h2>' + esc(sportName(w)) + ' <b class="big" style="color:#3aa0ff">' + (w.strain == null ? '–' : round(w.strain, 1).toFixed(1)) + '</b></h2>' +
+      return '<h2>' + esc(sportName(w)) + ' <b class="big" style="color:#3aa0ff">' + (fitbit ? hmClock(dur) : w.strain == null ? '–' : round(w.strain, 1).toFixed(1)) + '</b></h2>' +
         '<p class="muted small" style="margin:0 0 8px">' + esc(clock(w.start_time)) + ' – ' + esc(clock(w.end_time)) + ' · ' + hm(dur) + '</p>' +
         '<p class="cmp">This workout <span>vs. the same activity in the last 30 days</span></p>' +
-        metricRow('Strain', w.strain, '', same(function (x) { return x.strain; }), 0) +
+        (fitbit ? '' : metricRow('Strain', w.strain, '', same(function (x) { return x.strain; }), 0)) +
         metricRow('Duration', dur, '', same(function (x) { return x.end_time ? Date.parse(x.end_time) - Date.parse(x.start_time) : null; }), 0, hmClock) +
         metricRow('Average heart rate', w.average_heart_rate, 'bpm', same(function (x) { return x.average_heart_rate; }), 0, function (v) { return String(Math.round(v)); }) +
-        metricRow('Max heart rate', w.max_heart_rate, 'bpm', same(function (x) { return x.max_heart_rate; }), 0, function (v) { return String(Math.round(v)); }) +
+        (fitbit ? '' : metricRow('Max heart rate', w.max_heart_rate, 'bpm', same(function (x) { return x.max_heart_rate; }), 0, function (v) { return String(Math.round(v)); })) +
         metricRow('Calories', kcal(w.kilojoule), 'kcal', same(function (x) { return kcal(x.kilojoule); }), 0, function (v) { return String(Math.round(v)); }) +
-        (sc2.distance_meter != null ? metricRow('Distance', sc2.distance_meter / 1000, 'km', same(function (x) { return x.raw && x.raw.score && x.raw.score.distance_meter != null ? x.raw.score.distance_meter / 1000 : null; }), 0, function (v) { return v.toFixed(2); }) : '') +
-        (sc2.altitude_gain_meter != null ? metricRow('Elevation gain', sc2.altitude_gain_meter, 'm', same(function (x) { return x.raw && x.raw.score && x.raw.score.altitude_gain_meter; }), 0, function (v) { return String(Math.round(v)); }) : '') +
+        (extra.km != null ? metricRow('Distance', extra.km, 'km', same(function (x) { return workoutExtras(x).km; }), 0, function (v) { return v.toFixed(2); }) : '') +
+        (extra.climb != null ? metricRow('Elevation gain', extra.climb, 'm', same(function (x) { return workoutExtras(x).climb; }), 0, function (v) { return String(Math.round(v)); }) : '') +
         (zoneBars ? '<h3 class="subh">Heart rate zones</h3>' + zoneBars : '');
     }
     // overview
     var lines = [];
-    lines.push(['Recovery', rec ? '<span class="z-' + zone(rec.recovery_score) + '">' + round(rec.recovery_score) + '%</span>' : '–', 'recovery']);
-    lines.push(['HRV', rec ? Math.round(rec.hrv_rmssd_milli) + ' ms' : '–', 'recovery']);
-    lines.push(['Resting HR', rec ? Math.round(rec.resting_heart_rate) + ' bpm' : '–', 'recovery']);
-    lines.push(['Sleep', slp ? hmClock(slp.total_sleep_milli) + (slp.sleep_performance_percentage != null ? ' · ' + Math.round(slp.sleep_performance_percentage) + '%' : '') : '–', 'sleep']);
-    lines.push(['Strain', cyc && cyc.strain != null ? round(cyc.strain, 1).toFixed(1) : '–', 'strain']);
-    lines.push(['Calories', cyc && cyc.kilojoule != null ? kcal(cyc.kilojoule).toLocaleString('en-GB') + ' kcal' : '–', 'strain']);
-    return '<h2>Day summary</h2><p class="muted small" style="margin:0 0 6px">Tap Sleep, Recovery, Strain or an activity for details.</p>' +
+    if (fitbit) {
+      var active = activeMs(dd.daily);
+      lines.push(['HRV', withUnit(rec && rec.hrv_rmssd_milli, 'ms'), 'vitals']);
+      lines.push(['Resting HR', withUnit(rec && rec.resting_heart_rate, 'bpm'), 'vitals']);
+      lines.push(['Sleep', slp ? hmClock(slp.total_sleep_milli) : '–', 'sleep']);
+      lines.push(['Steps', withUnit(dd.daily && dd.daily.steps), 'activity']);
+      lines.push(['Moderate to peak heart rate', active == null ? '–' : hm(active), 'activity']);
+    } else {
+      lines.push(['Recovery', rec ? '<span class="z-' + zone(rec.recovery_score) + '">' + round(rec.recovery_score) + '%</span>' : '–', 'recovery']);
+      lines.push(['HRV', withUnit(rec && rec.hrv_rmssd_milli, 'ms'), 'recovery']);
+      lines.push(['Resting HR', withUnit(rec && rec.resting_heart_rate, 'bpm'), 'recovery']);
+      lines.push(['Sleep', slp ? hmClock(slp.total_sleep_milli) + (slp.sleep_performance_percentage != null ? ' · ' + Math.round(slp.sleep_performance_percentage) + '%' : '') : '–', 'sleep']);
+      lines.push(['Strain', cyc && cyc.strain != null ? round(cyc.strain, 1).toFixed(1) : '–', 'strain']);
+      lines.push(['Calories', cyc && cyc.kilojoule != null ? kcal(cyc.kilojoule).toLocaleString('en-GB') + ' kcal' : '–', 'strain']);
+    }
+    return '<h2>Day summary</h2><p class="muted small" style="margin:0 0 6px">' + (fitbit ? 'Tap Sleep, HRV, Steps' : 'Tap Sleep, Recovery, Strain') + ' or an activity for details.</p>' +
       lines.map(function (l) { return '<a class="mrow link" href="' + base + key + '/' + l[2] + '"><span class="mlabel">' + l[0] + '</span><span class="mval"><b>' + l[1] + '</b> <span class="muted">›</span></span></a>'; }).join('');
   }
   function strainWords(v) {
@@ -753,17 +850,22 @@
   }
 
   // ---- full-width trend charts with values and dates
-  function trendCharts(d, selKey, base) {
+  function trendCharts(d, selKey, base, fitbit) {
     var today = todayKey(), keys = [];
     for (var i = chartRange - 1; i >= 0; i--) keys.push(shiftKey(today, -i));
     var days = keys.map(function (k) { return dayData(d, k); });
     var series = [
       { title: 'Recovery', unit: '%', type: 'bar', max: 100, val: function (x) { return x.rec ? Math.round(x.rec.recovery_score) : null; }, color: function (v) { return zoneHex(v); }, fmt: function (v) { return v + '%'; }, view: 'recovery' },
       { title: 'Day strain', unit: '0–21', type: 'bar', max: 21, val: function (x) { return x.cyc && x.cyc.strain != null ? round(x.cyc.strain, 1) : null; }, color: function () { return '#3aa0ff'; }, fmt: function (v) { return v.toFixed(1); }, view: 'strain' },
-      { title: 'Heart rate variability', unit: 'ms', type: 'line', val: function (x) { return x.rec ? Math.round(x.rec.hrv_rmssd_milli) : null; }, color: function () { return '#ffffff'; }, fmt: String, view: 'recovery' },
-      { title: 'Resting heart rate', unit: 'bpm', type: 'line', val: function (x) { return x.rec ? Math.round(x.rec.resting_heart_rate) : null; }, color: function () { return '#ff8a80'; }, fmt: String, view: 'recovery' },
+      { title: 'Heart rate variability', unit: 'ms', type: 'line', val: function (x) { return x.rec ? whole(x.rec.hrv_rmssd_milli) : null; }, color: function () { return '#ffffff'; }, fmt: String, view: 'recovery' },
+      { title: 'Resting heart rate', unit: 'bpm', type: 'line', val: function (x) { return x.rec ? whole(x.rec.resting_heart_rate) : null; }, color: function () { return '#ff8a80'; }, fmt: String, view: 'recovery' },
       { title: 'Sleep', unit: 'hours', type: 'bar', val: function (x) { return x.sleep && x.sleep.total_sleep_milli != null ? x.sleep.total_sleep_milli : null; }, color: function () { return '#8fa6c0'; }, fmt: hmClock, view: 'sleep', maxFrom: function (vals) { return Math.max(10 * 3600000, Math.max.apply(null, vals) * 1.1); } }
     ];
+    if (fitbit) {
+      series = series.slice(2); // no recovery or strain
+      series.forEach(function (s) { if (s.view === 'recovery') s.view = 'vitals'; });
+      series.push({ title: 'Steps', unit: 'per day', type: 'bar', val: function (x) { return x.daily ? x.daily.steps : null; }, color: function () { return '#3aa0ff'; }, fmt: function (v) { return v.toLocaleString('en-GB'); }, view: 'activity', maxFrom: function (vals) { return Math.max(10000, Math.max.apply(null, vals) * 1.1); } });
+    }
     return series.map(function (s) { return trendChart(s, days, selKey, base); }).join('');
   }
 
