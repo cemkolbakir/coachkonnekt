@@ -131,6 +131,10 @@ tbody tr.click:hover { background: var(--panel-2); }
 .ring svg { width: min(150px, 100%); height: auto; }
 .ring-val { fill: var(--chalk); font-family: var(--display); font-weight: 700; font-size: 34px; }
 .ring-unit { font-size: 20px; }
+.ring.stat { justify-content: space-between; min-height: 130px; }
+.stat-val { margin: auto; font-family: var(--display); font-weight: 700; font-size: clamp(1.9rem, 7vw, 3rem); line-height: 1; }
+.stat-val small { font-family: Manrope, sans-serif; font-size: .85rem; font-weight: 500; color: var(--mute); margin-left: 4px; }
+.device { font-family: var(--mono); font-size: .65rem; font-weight: 400; letter-spacing: .06em; border: 1px solid var(--line); border-radius: 999px; padding: 1px 7px; color: var(--mute); white-space: nowrap; }
 .ring-label { font-family: var(--mono); font-size: .78rem; letter-spacing: .14em; text-transform: uppercase; }
 .daygrid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.5fr); gap: 16px; margin-bottom: 24px; align-items: start; }
 .acts { display: grid; gap: 8px; margin-top: 10px; }
